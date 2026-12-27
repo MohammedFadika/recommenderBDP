@@ -1,7 +1,7 @@
 package project
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.functions._ 
-
+import java.util.Locale
 
 object Recommend {
     def main(args: Array[String]): Unit = {
@@ -34,10 +34,6 @@ object Recommend {
     .groupBy("aid")
     .count()
     .withColumnRenamed("count", "aidpersession_count")
-    
-    itemCounts
-        .orderBy(desc("aidpersession_count"), asc("aid"))
-        .show(5)
 
     // Self-join to find pairs of aids by same session 
     val table1 = sessionItems.as("table1")
@@ -55,11 +51,71 @@ object Recommend {
     .count()
     .withColumnRenamed("count", "co_count")
 
-    // Top 10 most frequent aid pairs (tie-breaking by ascending aid's)
-    coOccurrences
+    // coOccurrences join with itemCounts twice to compute cosine similarity
+    val c1 = itemCounts.select(col("aid").as("c1_aid"), col("aidpersession_count").as("col1"))
+    val c2 = itemCounts.select(col("aid").as("c2_aid"), col("aidpersession_count").as("col2"))
+
+    val similarities = coOccurrences
+            .join(c1, col("aid1") === col("c1_aid"))
+            .join(c2, col("aid2") === col("c2_aid"))
+            .withColumn("similarity", col("co_count") / sqrt(col("col1") * col("col2")))
+            .select("aid1", "aid2", "co_count", "similarity")
+            .cache()
+
+    // Find the most popular aid (POP)
+    val popRow = itemCounts
+        .orderBy(desc("aidpersession_count"), asc("aid"))
+        .first()
+
+    val popItem = popRow.getLong(0)
+    val popItemCount  = popRow.getLong(1)
+
+
+    // Collect Top 10 pairs (TOP)
+    val topPairs = coOccurrences
     .orderBy(desc("co_count"), asc("aid1"), asc("aid2"))
-    .show(10)
+    .take(10)
+
+    // find all neighbors of pop (either aid 1 or 2)
+    val popNeighbors = similarities
+    .filter(col("aid1") === popItem || col("aid2") ===popItem)
+    .select(
+        when(col("aid1") === popItem, col("aid2")).otherwise(col("aid1")).as("neighbor"),
+        col("co_count"),
+        col("similarity")
+    )
+
+    val topByCount = popNeighbors
+    .orderBy(desc("co_count"), asc("neighbor"))
+    .take(10)
+
+    val topBySimilar = popNeighbors
+    .orderBy(desc("similarity"), asc("neighbor"))
+    .take(10)
+
+    // Print formatted RESULT lines
+    println("======================================")
+    println(s"RESULT\tPOP\t$popItem\t$popItemCount")
+
+    topPairs.zipWithIndex.foreach { case (row, idx) =>
+    val rank = idx + 1
+    println(s"RESULT\tTOP\t$rank\t${row.getLong(0)}\t${row.getLong(1)}\t${row.getLong(2)}")
+    }
+
+    topByCount.zipWithIndex.foreach { case (row, idx) =>
+    val rank = idx + 1
+    println(s"RESULT\tCNT\t$rank\t${row.getLong(0)}\t${row.getLong(1)}")
+    }
+
+    topBySimilar.zipWithIndex.foreach { case (row, idx) =>
+    val rank = idx + 1
+    val simStr = String.format(Locale.US, "%.4f", Double.box(row.getDouble(2)))
+    println(s"RESULT\tSIM\t$rank\t${row.getLong(0)}\t${row.getLong(1)}\t$simStr")
+    }
+    println("======================================")
 
     spark.stop()
+
+
 }
 }
